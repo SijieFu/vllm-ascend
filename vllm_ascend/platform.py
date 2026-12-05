@@ -1637,23 +1637,41 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
 
     # Update cudagraph_mode in some cases (read ascend_config.xlite_graph_config)
     if (xlite_config := ascend_config.xlite_graph_config).enabled:
+        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
         spec_config = vllm_config.speculative_config
-        mixed_mode = CUDAGraphMode.NONE if xlite_config.full_mode else compilation_config.cudagraph_mode.mixed_mode()
-        # TODO(SijieFu): properly resolve cudagraph_mode when xlite is enabled
-        # V2 always uses NONE for the decode graph mode in this path.
-        decode_mode = CUDAGraphMode.NONE
-        if not decode_mode or mixed_mode == decode_mode:
-            compilation_config.cudagraph_mode = cudagraph_mode = mixed_mode
-        else:
-            compilation_config.cudagraph_mode = cudagraph_mode = CUDAGraphMode((decode_mode.value, mixed_mode.value))
+
+        # Xlite serves the forward of every batch category it is enabled for (decode-only: decode
+        # batches; full: all batches) as eager python plus single-op dispatch. A FULL graph captures
+        # and replays only the native runnable — the model call it records never re-enters xlite — so
+        # cap the served categories' modes at PIECEWISE. Eager steps and the native fallback paths are
+        # unaffected.
+        def cap_at_piecewise(mode: CUDAGraphMode) -> CUDAGraphMode:
+            return CUDAGraphMode.PIECEWISE if mode == CUDAGraphMode.FULL else mode
+
+        cudagraph_mode = compilation_config.cudagraph_mode
+        decode_mode = cap_at_piecewise(cudagraph_mode.decode_mode())
+        mixed_mode = (
+            cap_at_piecewise(cudagraph_mode.mixed_mode()) if xlite_config.full_mode else cudagraph_mode.mixed_mode()
+        )
+        # CUDAGraphMode composites only exist with a FULL decode routine; after capping, the result
+        # collapses to the single strongest mode that stays within both routines' allowances
+        # (PIECEWISE decode alone brings xlite no graphs — its steps run the eager wrapper).
+        compilation_config.cudagraph_mode = cudagraph_mode = (
+            CUDAGraphMode.PIECEWISE
+            if decode_mode == CUDAGraphMode.PIECEWISE and mixed_mode != CUDAGraphMode.NONE
+            else CUDAGraphMode.NONE
+        )
+        # Breakable cudagraph would bake the wrapper's one-shot python (routing, metadata build)
+        # into its capture; xlite forwards must stay eager python.
+        if is_breakable_cudagraph_enabled(compilation_config):
+            compilation_config.use_breakable_cudagraph = False
+            logger.info_once("Xlite graph enabled; breakable cudagraph disabled (xlite forwards run eagerly).")
         if spec_config and spec_config.enforce_eager is None and cudagraph_mode:
             spec_config.enforce_eager = enforce_eager
-        enforce_eager = enforce_eager or not cudagraph_mode or xlite_config.full_mode or not cudagraph_mode.mixed_mode()
-        model_config.enforce_eager = enforce_eager
         logger.info_once(
-            "Xlite graph enabled; falling back `compilation_config.cudagraph_mode` to %s (enforce_eager: %s)",
+            "Xlite graph enabled; capping `compilation_config.cudagraph_mode` to %s for xlite-served batches",
             compilation_config.cudagraph_mode,
-            enforce_eager,
         )
 
     if enforce_eager:

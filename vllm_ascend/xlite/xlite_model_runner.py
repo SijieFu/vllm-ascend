@@ -18,12 +18,13 @@
 #
 """xlite model runner mixin and the MRV2 subclass for `vllm-ascend`"""
 
-from contextlib import AbstractContextManager, contextmanager
-from typing import Any
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
 from vllm.logger import logger
+from vllm.utils.mem_utils import DeviceMemoryProfiler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -32,6 +33,9 @@ from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
 from vllm_ascend.xlite.utils import _TensorRepr
 from vllm_ascend.xlite.xlite import XliteWrapper
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
 
 
 def _hidden_state_cache_layers(kv_cache_config: KVCacheConfig) -> frozenset[str]:
@@ -57,23 +61,6 @@ class XliteModelRunnerMixin:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         assert get_ascend_config().xlite_graph_config.enabled, "xlite graph must be enabled to use XliteModelRunner"
         super().__init__(*args, **kwargs)
-
-    @contextmanager
-    def _bypass_xlite_wrapper(self):
-        """Temporarily route ``self.model`` to the native runnable.
-
-        Profile runs and dummy runs (including ``execute_dummy_batch`` and cudagraph capture warmups) should not enter
-        the xlite forward path.
-        """
-        if not self.runner_enabled:
-            yield
-            return
-
-        self.model = self.fallback_model
-        try:
-            yield
-        finally:
-            self.model = self.runner_model  # type: ignore[assignment]
 
     @property
     def model(self) -> nn.Module:
@@ -122,8 +109,8 @@ class XliteModelRunnerMixin:
 class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: ignore[misc]
     """xlite model runner for model runner V2 (`vllm_ascend/worker/v2/model_runner.py`).
 
-    Keeps all V2-only adaptations (KV cache regrouping, `decode_query_len` alias, sparse C8 guard,
-    `load_model` signature) here so that the V1 subclass can be removed without touching it.
+    Keeps all V2-only adaptations (KV cache regrouping, sparse C8 guard, `load_model` signature) here
+    so that the V1 subclass can be removed without touching it.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -134,45 +121,64 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
         if enable_sparse_sfa_c8 or enable_sparse_li_c8:
             logger.error("xlite does not currently support Sparse SFA/LI C8.")
 
-    @property
-    def uniform_decode_query_len(self) -> int:
-        """V1-compatibility alias for the V2 ``decode_query_len`` attribute.
-
-        ``NPUWorker.execute_dummy_batch`` reads the V1 attribute name via ``getattr`` to size DP dummy
-        batches; the attribute was renamed in V2, and without this alias the fallback would silently
-        size them to a single token per rank.
-        """
-        return self.decode_query_len
-
     def get_model(self) -> nn.Module:
-        """Returns the unwrapper fallback model. See :meth:`NPUModelRunner.get_model` for details."""
-        with self._bypass_xlite_wrapper():
-            return super().get_model()
+        """Returns the unwrapped fallback model. See :meth:`NPUModelRunner.get_model` for details."""
+        return self.fallback_model
 
     def load_model(self, load_dummy_weights: bool = False, *args: Any, **kwargs: Any) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
         self.fallback_model = self.model
         # NOTE: this will create a circular reference between XliteModelRunner and XliteWrapper instances,
         # but this should be fine since they are both long-lived objects
-        self.model = self.runner_model = self.runner_cls(self, self.vllm_config, device=self.device)  # type: ignore[assignment]
+        with DeviceMemoryProfiler() as profiler:
+            self.model = self.runner_model = self.runner_cls(  # type: ignore[assignment]
+                self, self.vllm_config, device=self.device
+            )
+        # The wrapper's persistent workspaces are allocated after the base load's measurement window;
+        # count them as model memory so the KV cache budget sees them.
+        self.model_memory_usage += profiler.consumed_memory
+
+    def gather_batch_req_state(self, scheduler_output: "SchedulerOutput", dummy_run: bool):
+        """Classify the step for :class:`XliteWrapper` before ``prepare_inputs`` runs.
+
+        The wrapper consumes the classification to route decode-only mode by batch category instead of
+        re-deriving it at forward time. Only authoritative without data parallelism: with DP > 1 each
+        rank classifies its own batch and the wrapper falls back to the token-budget rule, which is
+        DP-uniform by construction. PCP re-partitions the batch, so it also keeps the token rule.
+        """
+        batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        if self.runner_enabled:
+            decode_eligible = None
+            if batch_state is not None and self.pcp_manager is None:
+                decode_eligible = getattr(batch_state, "decode_graph_eligible", None)
+                decode_eligible = None if decode_eligible is None else bool(decode_eligible)
+            self.runner_model.step_decode_eligible = decode_eligible
+        return batch_state, uniform_token_count
+
+    def capture_model(self, *, profile_only: bool = False) -> int:
+        """Route the whole capture phase to the native runnable.
+
+        The captured graphs record the native model anyway (``ModelWithContext`` sets the capturing
+        flag), but the capture loop's per-descriptor warmup passes would otherwise run the xlite
+        forward on the capture stream, whose event syncs stall inside the capture context.
+        """
+        self.runner_model.in_capture_phase = True
+        try:
+            return super().capture_model(profile_only=profile_only)
+        finally:
+            self.runner_model.in_capture_phase = False
 
     def _dummy_run(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        """Route dummy/profile runs to the native runnable, bypassing the xlite wrapper.
+        """Dummy runs take the wrapper's own routing: profile and capture warmups fall back to the
+        native runnable inside :meth:`XliteWrapper.forward`, while DP idle-rank dummy batches must run
+        the xlite forward (clamped to one token per rank) to keep the DP collectives aligned.
 
-        See :meth:`_bypass_xlite_wrapper` for why dummy runs must not trigger the xlite forward. Delegates every
-        argument to the base implementation unchanged. The guards read keyword arguments only; ``uniform_decode``
-        and ``is_profile`` are keyword-only in the V2 base signature, so they cannot arrive positionally here.
+        ``uniform_decode`` is keyword-only in the base signature, so it cannot arrive positionally here.
         """
-        if not kwargs.get("is_profile", False):
-            # DP `execute_dummy_batch` must be routed to xlite forward path to avoid out of sync issues
-            if kwargs.get("uniform_decode") and self.runner_enabled:
-                # xlite only needs one token for one request from a dummy rank
-                with self.runner_model.dummy_batch():
-                    return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
-            return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
-
-        with self._bypass_xlite_wrapper():
-            return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
+        if kwargs.get("uniform_decode") and self.runner_enabled:
+            with self.runner_model.dummy_batch():
+                return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
+        return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, kv_cache_allocation_context: AbstractContextManager | None = None

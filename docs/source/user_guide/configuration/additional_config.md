@@ -153,7 +153,7 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `False` | Whether to enable Xlite graph mode. See [Using XliteGraph](../feature_guide/graph_mode.md#using-xlitegraph) for the supported models, the decode-only vs. full-mode distinction, and examples. |
-| `full_mode` | bool | `False` | Token budget sizing for the xlite runtime. Batches are routed by token count: those within the budget run on the xlite runtime, larger ones fall back to the runnable under ACLGraph. By default (`False`), the budget is sized for decode steps (`max_num_seqs × (1 + num_speculative_tokens)`), so prefill and large mixed batches typically fall back. When `True`, the budget is `max_num_batched_tokens`, so xlite handles prefill and decode alike, ACLGraph capture is not used, and `--enforce-eager` is recommended (unless speculative decoding is configured, etc.). Since v0.28.0, routing is by token count instead of the batch attention state. |
+| `full_mode` | bool | `False` | Token budget sizing for the xlite runtime. Routing is decided per step: decode-only (`False`) sends decode-category steps within the decode-sized budget (`max_num_seqs × (1 + num_speculative_tokens)`) to xlite and prefill/mixed steps to the native runnable; full mode (`True`) uses `max_num_batched_tokens`, so xlite handles prefill and decode alike. With xlite enabled, graph modes are capped at `PIECEWISE` for the batch categories xlite serves (a FULL graph would replay the native model and bypass xlite); `--enforce-eager` is still recommended in full mode. |
 
 **finegrained_tp_config**
 

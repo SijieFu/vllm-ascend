@@ -336,20 +336,26 @@ pip install xlite
 
 ### Decode-only vs. full mode
 
-XliteGraph has two modes, selected by `xlite_graph_config.full_mode`. In both modes, every batch is routed by its **token count** (the maximum number of tokens across all data-parallel ranks): batches that fit within the token budget xlite preallocates are executed by the xlite runtime — regardless of whether they contain prefill or decode — while larger batches fall back to the native runnable, captured/replayed by ACLGraph. The modes differ in the token budget xlite preallocates:
+XliteGraph has two modes, selected by `xlite_graph_config.full_mode`. In both modes, routing is decided per step, before the model inputs are prepared: **structural** runs stay on the native runnable (graph capture, memory/balanced-MoE profiling), then the **token budget** applies (the maximum number of tokens across all data-parallel ranks), and — in decode-only mode without data parallelism — the **batch category**: the runner classifies the step as decode (no request is prefilling; one-token prompt extensions count as decode) or prefill/mixed. The modes differ in the token budget xlite preallocates:
 
 | Mode | `full_mode` | Preallocated token budget | Batches handled by the xlite runtime |
 |---|---|---|---|
-| **Decode-only** (default) | `False` | `max_num_seqs × (1 + num_speculative_tokens)` | Batches within the decode-sized budget — typically decode steps (including MTP), and any small prefill/mixed batch that happens to fit |
+| **Decode-only** (default) | `False` | `max_num_seqs × (1 + num_speculative_tokens)` | Decode-category steps within the decode-sized budget (single DP); with DP > 1, any batch within the budget |
 | **Full** | `True` | `max-num-batched-tokens` | Any batch up to `max-num-batched-tokens`, i.e., prefill, decode, and mixed batches alike |
 
-In **decode-only mode** (the default), the budget is sized for a decode step: the maximum number of running requests times the per-request decode tokens (1, plus the speculative tokens when MTP-style speculative decoding is enabled). Batches that exceed this budget — such as prefill and large mixed batches — fall back to the native runnable. This keeps the xlite hidden-state workspace small, and is the recommended option — `Xlite` is still evolving, and decode-only mode is more performant and robust for most workloads.
+In **decode-only mode** (the default), the budget is sized for a decode step: the maximum number of running requests times the per-request decode tokens (1, plus the speculative tokens when MTP-style speculative decoding is enabled). Prefill and mixed batches run on the native runnable — eager, or replayed by ACLGraph when a graph mode is active — which keeps the xlite hidden-state workspace small; this is the recommended option, as `Xlite` is still evolving and decode-only mode is more performant and robust for most workloads.
 
-In **full mode**, the budget is `max-num-batched-tokens`, so the xlite runtime drives prefill and decode alike; only batches that exceed `max-num-batched-tokens` (e.g., certain profile runs) fall back. Because xlite itself manages the full forward, ACLGraph capture should be disabled, especially under memory constraints, for higher concurrency and better performance.
+In **full mode**, the budget is `max-num-batched-tokens`, so the xlite runtime drives prefill and decode alike; only batches that exceed `max-num-batched-tokens` (e.g., certain profile runs) fall back to the native runnable.
+
+### Graph and compilation modes with XliteGraph
+
+The xlite forward runs as eager python with single-op kernel dispatch, so a **FULL** ACL graph — which captures and replays the native model call without re-entering xlite — cannot serve it. When xlite is enabled, the graph modes of the batch categories xlite serves are capped at `PIECEWISE` (eager steps and the native fallback paths are unaffected), and breakable cudagraph is disabled. Warmup, compilation, and memory-profiling runs now flow through the same routing: batches that will run on xlite at runtime are warmed up on the xlite path, while profile runs before the KV caches are registered stay native.
+
+Since xlite drives most forwards itself, graph modes mostly benefit the **native** batches of decode-only mode (prefill/mixed steps and overflow batches). In full mode, `enforce_eager=True` remains the recommended setting to skip the mostly-unused capture and compilation work.
 
 !!! note
 
-    Since v0.28.0, batches are routed by **token count** instead of the batch attention state: any batch within the preallocated budget runs on the xlite runtime, whether prefill, decode, or mixed. Before v0.28.0, decode-only mode only handled batches whose attention state was decode — any batch with a prefill was routed back to ACLGraph — so small prefill/mixed batches could never take the xlite path.
+    Since v0.28.0, batches are routed by their step classification and token budget instead of the batch attention state inspected inside the forward. Before v0.28.0, decode-only mode only handled batches whose attention state was decode — any batch with a prefill was routed back to ACLGraph — so small prefill/mixed batches could never take the xlite path.
 
 ### Supported models
 

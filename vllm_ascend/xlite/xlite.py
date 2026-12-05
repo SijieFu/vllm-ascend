@@ -1628,12 +1628,17 @@ def get_adapter_xlite_model(npu_runner: XliteModelRunner, vllm_config: VllmConfi
     return strategy_class(npu_runner, vllm_config)
 
 
-class XliteWrapper:
-    """A graph-based wrapper that dispatches between xlite and runnable paths.
+class XliteWrapper(nn.Module):
+    """A wrapper that dispatches between the xlite and native forward paths.
 
-    Since v0.28.0, batches are routed by token count (max across DP ranks) instead of the batch attention state:
-    batches within the preallocated budget (:attr:`max_tokens`, sized by ``full_mode``) run on xlite, others fall
-    back to the native runnable.
+    Routing is decided per step, before any xlite state is touched: structurally (graph capture and
+    profiling runs stay on the native runnable), by the token budget (max across DP ranks), and — for
+    decode-only mode without data parallelism — by the runner's early batch classification
+    (:attr:`step_decode_eligible`), so prefill and mixed batches stay native. Full mode routes every
+    batch within the budget to xlite.
+
+    An ``nn.Module`` so the graph machinery's module traversal (e.g. ``has_compiled_submodule``
+    during capture) reaches the compiled native runnable registered as :attr:`npu_runnable`.
     """
 
     def __init__(self, npu_runner: XliteModelRunner, vllm_config: VllmConfig, device: torch.device) -> None:
@@ -1647,6 +1652,7 @@ class XliteWrapper:
         Raises:
             ValueError: If xlite runtime tensor-pool initialization fails.
         """
+        super().__init__()
         self.npu_runner: XliteModelRunner = npu_runner
         self.npu_runnable: nn.Module = npu_runner.fallback_model
         self.device = device
@@ -1654,6 +1660,16 @@ class XliteWrapper:
         self.full_mode: bool = get_ascend_config().xlite_graph_config.full_mode
         self.data_parallel_size = vllm_config.parallel_config.data_parallel_size
         self._is_dummy_batch: bool = False
+        # None until `register_kv_caches` runs: memory-profile forwards precede KV-cache allocation
+        # and must route to the native runnable.
+        self.kv_caches = None
+        # The runner's early batch classification for the upcoming step (None when unknown); consumed
+        # by `forward` in decode-only mode without data parallelism.
+        self.step_decode_eligible: bool | None = None
+        # Set by `XliteModelRunnerV2.capture_model` for the whole graph-capture phase: the xlite
+        # runtime's forward thread and its stream-event syncs are incompatible with the capture
+        # stream context (an xlite warmup forward inside the capture loop stalls RecordOutputEvent).
+        self.in_capture_phase = False
 
         set_dummy_tensor(torch.empty(1, device=device, dtype=vllm_config.model_config.dtype))
         self.adapter_xlite_model = get_adapter_xlite_model(npu_runner, vllm_config)  # python adapter instance
@@ -1709,6 +1725,9 @@ class XliteWrapper:
     def __getattr__(self, key: str) -> Any:
         """Proxy unknown attributes to the wrapped runnable model.
 
+        Submodule/parameter/buffer names registered with ``nn.Module`` are resolved first, so
+        ``self.npu_runnable`` itself must not fall through to the proxy.
+
         Args:
             key (str): The attribute name requested by the caller.
 
@@ -1718,6 +1737,10 @@ class XliteWrapper:
         Returns:
             Any: Attribute value resolved from the runnable.
         """
+        try:
+            return super().__getattr__(key)
+        except AttributeError:
+            pass
         try:
             return getattr(self.npu_runnable, key)
         except Exception as e:  # runnable may raise various exceptions
@@ -1747,7 +1770,7 @@ class XliteWrapper:
         Idle DP ranks run ``NPUWorker.execute_dummy_batch`` through the xlite forward to keep the DP collectives
         aligned. xlite only requires such a rank to contribute a minimum of one token for one request, so while
         the flag is set the wrapper clamps every request-derived quantity to exactly that. The DP-agreed output
-        buffer size is unaffected (see `XliteWrapper.__call__`).
+        buffer size is unaffected (see `XliteWrapper.forward`).
         """
         self._is_dummy_batch = True
         try:
@@ -1950,7 +1973,46 @@ class XliteWrapper:
         self._append_extra_block_tables(meta, self._common_attn_metadata_by_group(), self._kv_cache_groups(), is_dummy)
         return meta
 
-    def __call__(
+    def _step_num_tokens(self, forward_context: Any) -> int | None:
+        """The step's token count, max across DP ranks, without touching attention metadata."""
+        if (num_tokens := _EXTRA_CTX.max_tokens_across_dp) is not None:
+            return num_tokens
+        if (dp_metadata := forward_context.dp_metadata) is not None:
+            return int(dp_metadata.num_tokens_across_dp_cpu.max().item())
+        return None
+
+    def _over_budget(self, num_tokens: int) -> bool:
+        """Whether the step exceeds the preallocated xlite token budget."""
+        if num_tokens <= self.max_tokens:
+            return False
+        if self.full_mode:
+            logger.warning_once(
+                "xlite: token number exceeded expected limit (%d >%d), consider opening an issue at %s",
+                num_tokens,
+                self.max_tokens,
+                "https://atomgit.com/openeuler/GVirt",
+            )
+        return True
+
+    def _route_native(self, forward_context: Any) -> bool:
+        """Decide the forward backend for this step before any xlite state is touched.
+
+        Structural guards first: graph capture records only the native runnable (the ``capturing``
+        flag plus the whole capture phase — the xlite forward thread cannot run on the capture
+        stream), and profile runs either precede KV-cache registration (memory profiling) or carry
+        the MRV2 profile-run marker (balanced-MoE / adaptive-verification profiling). Then the step
+        routing: the token budget (max across DP ranks, DP-uniform by construction), and the runner's
+        early batch classification for decode-only mode — only authoritative without data
+        parallelism, where all ranks must share one backend.
+        """
+        if _EXTRA_CTX.capturing or _EXTRA_CTX.in_profile_run or self.kv_caches is None or self.in_capture_phase:
+            return True
+        if (num_tokens := self._step_num_tokens(forward_context)) is not None and self._over_budget(num_tokens):
+            return True
+        # Decode-only without DP: prefill/mixed batches belong to the native runnable.
+        return not self.full_mode and self.data_parallel_size == 1 and self.step_decode_eligible is False
+
+    def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -1958,7 +2020,7 @@ class XliteWrapper:
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs: Any,
     ) -> XliteForwardResult:
-        """Run one forward step through xlite graph or fallback runnable path.
+        """Run one forward step through xlite or the fallback runnable path.
 
         Args:
             input_ids (torch.Tensor | None): Token IDs for current step.
@@ -1970,11 +2032,13 @@ class XliteWrapper:
             **model_kwargs (Any): Additional keyword arguments for the runnable.
 
         Returns:
-            XliteForwardResult: Forward outputs from xlite graph or the original runnable implementation.
+            XliteForwardResult: Forward outputs from xlite or the original runnable implementation.
         """
         forward_context = get_forward_context()
+        if self._route_native(forward_context):
+            return self.npu_runnable(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
         common = self._common_attn_metadata()
-        # Route by token count, max across DP ranks (graph modes hold the bucket-padded count — safe:
+        # Token count, max across DP ranks (graph modes hold the bucket-padded count — safe:
         # xlite only requires DP-uniform output rows never smaller than the rank's own token count).
         num_tokens: int
         if (num_tokens := _EXTRA_CTX.max_tokens_across_dp) is None:
@@ -1982,14 +2046,7 @@ class XliteWrapper:
                 num_tokens = dp_metadata.num_tokens_across_dp_cpu.max().item()
             else:
                 num_tokens = common.num_actual_tokens
-        if num_tokens > self.max_tokens:
-            if self.full_mode:
-                logger.warning_once(
-                    "xlite: token number exceeded expected limit (%d >%d), consider opening an issue at %s",
-                    num_tokens,
-                    self.max_tokens,
-                    "https://atomgit.com/openeuler/GVirt",
-                )
+        if self._over_budget(num_tokens):
             return self.npu_runnable(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
 
         # `input_ids` / `inputs_embeds` length = padded token count = the output rows consumers expect.

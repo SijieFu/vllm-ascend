@@ -30,10 +30,3 @@ class XliteWorker(NPUWorker):
         logger.info_once("XliteModelRunner: using xlite model runner class `%s`", XliteModelRunnerV2.__name__)
         self.xlite_runner = runner = XliteModelRunnerV2(self.vllm_config, self.device)
         return runner
-
-    def compile_or_warm_up_model(self):
-        # Currently, the xlite runner does not need explicit compilation or warmup
-        if not hasattr(self, "xlite_runner"):
-            return super().compile_or_warm_up_model()
-        with self.xlite_runner._bypass_xlite_wrapper():
-            return super().compile_or_warm_up_model()
