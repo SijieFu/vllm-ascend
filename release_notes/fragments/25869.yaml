@@ -1,0 +1,4 @@
+pr: 25869
+entries:
+  - category: feature
+    text: XliteGraph now supports INT8 sparse caches on GLM DSA models — `--kv-cache-dtype int8` and `--attention_config.indexer_kv_dtype int8`, independently or together.
